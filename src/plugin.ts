@@ -1,4 +1,5 @@
 import { JupyterFrontEnd } from '@jupyterlab/application';
+import type { MarkdownCell } from '@jupyterlab/cells';
 import {
   INotebookTracker,
   NotebookActions,
@@ -1371,6 +1372,37 @@ const plugin = (
     }
   };
 
+  /**
+   * Show a Markdown cell the way it reads, not as source.
+   *
+   * JupyterLab opens an empty Markdown cell in its editor and leaves it there,
+   * so a cell that is added first and filled in afterwards - by an agent, or
+   * in the notebook beside the slides - would keep showing raw Markdown. A
+   * cell that is being typed in is left alone.
+   */
+  const renderMarkdown = (cell: MarkdownCell): void => {
+    if (
+      !cell.isDisposed &&
+      !cell.rendered &&
+      cell.model.sharedModel.getSource().trim() &&
+      !cell.node.contains(document.activeElement)
+    ) {
+      cell.rendered = true;
+    }
+  };
+
+  /**
+   * `renderMarkdown` for a cell whose text changes while it is on a slide.
+   *
+   * Connected with the cell as `this`, so that laying the slides out again
+   * does not connect it twice. The class is only there during the show.
+   */
+  const onMarkdownFilled = function (this: MarkdownCell): void {
+    if (this.node.closest('.slide-container')) {
+      renderMarkdown(this);
+    }
+  };
+
   /** Group `cells` into slides and build the `<section>` of each. */
   const layOutSlides = (
     session: ISlideshowSession,
@@ -1387,6 +1419,10 @@ const plugin = (
 
     cells.forEach((cell, index) => {
       session.cellIds.set(index, cell.model.id);
+      if (cell.model.type === 'markdown') {
+        renderMarkdown(cell);
+        cell.model.contentChanged.connect(onMarkdownFilled, cell);
+      }
       const slideType = cell.model.metadata.slideshow?.slide_type;
       const transition = cell.model.metadata.slideshow?.transition;
       const transitionOut = cell.model.metadata.slideshow?.transition_out;
@@ -2204,12 +2240,10 @@ const plugin = (
     const panel = session.deck;
     if (start) {
       panel.content.addClass('slide-container');
-      panel.toolbar.addClass(SlideType.HIDDEN);
-      if (session.windowed) {
-        // Give the deck the toolbar's height too: a second view of the
-        // notebook has no use for a toolbar nobody can see.
-        panel.toolbar.hide();
-      }
+      // Hide the toolbar as a widget, not with a style: JupyterLab would go on
+      // laying it out, find it has no width, and move all its buttons into the
+      // "..." menu, where they stay after the show.
+      panel.toolbar.hide();
 
       guardLayoutDetach(session);
 
@@ -2255,10 +2289,7 @@ const plugin = (
         .forEach(footer => footer.classList.add(SlideType.HIDDEN));
     } else {
       panel.content.removeClass('slide-container');
-      panel.toolbar.removeClass(SlideType.HIDDEN);
-      if (session.windowed) {
-        panel.toolbar.show();
-      }
+      panel.toolbar.show();
 
       // resume windowing update
       setWindowingMode(panel.content, session.windowingMode);
