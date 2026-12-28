@@ -51,7 +51,6 @@ const initAnimate = function (Reveal) {
 
   var playback = false;
   var isRecording = false;
-  var timer = null;
   var animatedSVGs = [];
 
   var printMode = /print-pdf/gi.test(window.location.search);
@@ -193,6 +192,7 @@ const initAnimate = function (Reveal) {
     }
 
     animatedSVGs[index].animation = new Timeline().persist(true);
+    watchTime(animatedSVGs[index]);
     animatedSVGs[index].animationSchedule = []; // completion time of each fragment animation
 
     // setup animation
@@ -302,109 +302,148 @@ const initAnimate = function (Reveal) {
     animateSlide(0);
   }
 
-  function play() {
-    //console.log("Play",Reveal.getCurrentSlide());
-    var elements = Reveal.getCurrentSlide().querySelectorAll('[data-animate]');
+  // Set up the drawings that joined the deck after it was built: a cell added
+  // while presenting, or one whose source was edited. sliveshow fires this
+  // event on the deck; the drawings already running are left alone.
+  Reveal.getRevealElement().addEventListener('sliveshow:animate', function () {
+    var elements = Reveal.getRevealElement().querySelectorAll(
+      '[data-animate]:not([data-animation-index])'
+    );
     for (var i = 0; i < elements.length; i++) {
-      //   console.warn('Play', elements[i]);
-      const index = elements[i].getAttribute('data-animation-index');
-      try {
-        animatedSVGs[index]?.animation?.play();
-      } catch (error) {
-        console.error('sliveshow: error playing animation', index, error);
-      }
+      setupAnimations(
+        animatedSVGs.length,
+        elements[i],
+        parseComments(elements[i])
+      );
     }
-    autoPause();
+  });
+
+  /*****************************************************************
+   ** Stopping a stage at its end
+   ******************************************************************/
+  // A stage used to be stopped by a setTimeout set for its length. On a busy
+  // page that timer fires late, the timeline runs on into the next stage, and
+  // the shape of the next click shows faintly before its click. So go by the
+  // timeline's own clock: `stopAt` is where it has to stop, checked on every
+  // step it takes. A step that lands past the end is wound back in the same
+  // task, before the browser paints it.
+  function watchTime(entry) {
+    entry.stopAt = null;
+    entry.animation.on('time', function (event) {
+      if (entry.stopAt === null || event.detail < entry.stopAt) {
+        return;
+      }
+      var end = entry.stopAt;
+      entry.stopAt = null;
+      queueMicrotask(function () {
+        // A click may have moved the timeline on in the meantime.
+        if (entry.stopAt === null) {
+          reachEnd(entry, end);
+        }
+      });
+    });
+  }
+
+  function reachEnd(entry, end) {
+    try {
+      if (entry.looping) {
+        entry.animation.time(entry.animationSchedule[0].begin || 0);
+        entry.stopAt = end;
+        entry.animation.play();
+      } else {
+        entry.animation.time(end);
+        entry.animation.pause();
+      }
+    } catch (error) {
+      console.error('sliveshow: error ending animation stage', error);
+    }
+  }
+
+  // The animations on the current slide.
+  function currentEntries() {
+    var slide = Reveal.getCurrentSlide();
+    if (!slide) {
+      return [];
+    }
+    return [...slide.querySelectorAll('[data-animate]')]
+      .map(
+        element => animatedSVGs[element.getAttribute('data-animation-index')]
+      )
+      .filter(entry => entry && entry.animation && entry.animationSchedule);
+  }
+
+  // The stage `entry` is in: stage k belongs to the k-th fragment, and a slide
+  // may have more fragments than the animation has stages.
+  function stageOf(entry) {
+    var fragment = Reveal.getIndices().f + 1 || 0; // in reveal.js fragments start with index 0, here with index 1
+    var last = entry.animationSchedule.length - 1;
+    return { stage: Math.min(fragment, last), beyond: fragment > last };
+  }
+
+  function play() {
+    currentEntries().forEach(entry => {
+      try {
+        var { stage, beyond } = stageOf(entry);
+        if (stage < 0) {
+          return;
+        }
+        var end = entry.animationSchedule[stage].end;
+        var isLast = stage === entry.animationSchedule.length - 1;
+        if (entry.animation.time() >= end && !(entry.loop && isLast)) {
+          // nothing (left) to play in this stage
+          entry.stopAt = null;
+          entry.animation.pause();
+          return;
+        }
+        if (beyond && entry.stopAt !== null) {
+          return; // still playing its last stage: let it
+        }
+        entry.looping = entry.loop && isLast;
+        entry.stopAt = end;
+        entry.animation.play();
+      } catch (error) {
+        console.error('sliveshow: error playing animation', error);
+      }
+    });
   }
 
   function pause() {
-    //console.log("Pause");
-    if (timer) {
-      clearTimeout(timer);
-      timer = null;
-    }
-
-    var elements = Reveal.getCurrentSlide().querySelectorAll('[data-animate]');
-    for (var i = 0; i < elements.length; i++) {
-      const index = elements[i].getAttribute('data-animation-index');
+    currentEntries().forEach(entry => {
       try {
-        animatedSVGs[index]?.animation?.pause();
+        entry.stopAt = null;
+        entry.animation.pause();
       } catch (error) {
-        console.error('sliveshow: error pausing animation', index, error);
+        console.error('sliveshow: error pausing animation', error);
       }
-    }
-  }
-
-  function autoPause() {
-    if (timer) {
-      clearTimeout(timer);
-      timer = null;
-    }
-    var fragment = Reveal.getIndices().f + 1 || 0; // in reveal.js fragments start with index 0, here with index 1
-
-    var elements = Reveal.getCurrentSlide().querySelectorAll('[data-animate]');
-
-    for (var i = 0; i < elements.length; i++) {
-      const index = elements[i].getAttribute('data-animation-index');
-      if (
-        animatedSVGs[index]?.animation &&
-        animatedSVGs[index].animationSchedule[fragment]
-      ) {
-        //console.log( animatedSVGs[index].animationSchedule[fragment].end, animatedSVGs[index].animation.time());
-        var timeout =
-          animatedSVGs[index].animationSchedule[fragment].end -
-          animatedSVGs[index].animation.time();
-        // When this SVG is configured to loop and we're at its final fragment,
-        // restart from the beginning instead of pausing at the end.
-        var isLastFragment =
-          fragment >= animatedSVGs[index].animationSchedule.length - 1;
-        if (animatedSVGs[index].loop && isLastFragment) {
-          timer = setTimeout(loopRestart, timeout);
-        } else {
-          timer = setTimeout(pause, timeout);
-        }
-      }
-      //console.log("Auto pause",animatedSVGs[index], timeout);
-    }
-  }
-
-  // Restart looping animations on the current slide from time 0 and keep
-  // playing. play() re-arms autoPause(), which re-arms this restart, so the
-  // animation cycles continuously until the slide changes.
-  function loopRestart() {
-    var elements = Reveal.getCurrentSlide().querySelectorAll('[data-animate]');
-    for (var i = 0; i < elements.length; i++) {
-      const index = elements[i].getAttribute('data-animation-index');
-      if (animatedSVGs[index]?.animation && animatedSVGs[index].loop) {
-        animatedSVGs[index].animation.time(
-          animatedSVGs[index].animationSchedule[0].begin || 0
-        );
-      }
-    }
-    play();
+    });
   }
 
   function seek(timestamp) {
-    //console.log("Seek", timestamp);
-    var elements = Reveal.getCurrentSlide().querySelectorAll('[data-animate]');
-    var fragment = Reveal.getIndices().f + 1 || 0; // in reveal.js fragments start with index 0, here with index 1
-    for (var i = 0; i < elements.length; i++) {
-      const index = elements[i].getAttribute('data-animation-index');
-      //console.log("Seek",timestamp,animatedSVGs[index].animationSchedule[fragment].begin + (timestamp || 0) );
-      if (
-        animatedSVGs[index]?.animation &&
-        animatedSVGs[index].animationSchedule[fragment]
-      ) {
-        animatedSVGs[index].animation.time(
-          animatedSVGs[index].animationSchedule[fragment].begin +
-            (timestamp || 0)
-        );
+    currentEntries().forEach(entry => {
+      try {
+        var { stage, beyond } = stageOf(entry);
+        if (stage < 0) {
+          return;
+        }
+        var { begin, end } = entry.animationSchedule[stage];
+        if (beyond) {
+          // A click that has no stage of its own, such as a bullet next to a
+          // looping drawing, must not disturb it. Arriving at the slide with
+          // the clicks already made (from the slide after it), show the end.
+          if (entry.stopAt !== null || entry.animation.time() >= end) {
+            return;
+          }
+          if (!entry.loop) {
+            entry.animation.time(end);
+          }
+          return;
+        }
+        entry.stopAt = null;
+        entry.animation.time(begin + (timestamp || 0));
+      } catch (error) {
+        console.error('sliveshow: error seeking animation', error);
       }
-    }
-    if (timer) {
-      // update time if animation is running
-      autoPause();
-    }
+    });
   }
 
   // Control animation
@@ -496,7 +535,14 @@ const initAnimate = function (Reveal) {
       initialize();
 
       Reveal.addEventListener('slidechanged', function () {
-        //console.log('slidechanged',Reveal.getIndices());
+        // Stop whatever the slide we left was playing.
+        var here = currentEntries();
+        animatedSVGs.forEach(entry => {
+          if (entry.animation && !here.includes(entry)) {
+            entry.stopAt = null;
+            entry.animation.pause();
+          }
+        });
         animateSlide(0);
       });
 
@@ -575,11 +621,10 @@ console.log('resumed ');
     if (!root || !root.isConnected) {
       return;
     }
-    // scoped to the deck for the same reason as initialize()
-    var elements = root.querySelectorAll('[data-animate]');
-    for (var i = 0; i < elements.length; i++) {
+    for (var i = 0; i < animatedSVGs.length; i++) {
       try {
-        if (animatedSVGs[i]?.animation && animatedSVGs[i].animationSchedule) {
+        if (animatedSVGs[i].animation && animatedSVGs[i].animationSchedule) {
+          animatedSVGs[i].stopAt = null;
           animatedSVGs[i].animation.stop();
         }
       } catch (error) {
