@@ -549,3 +549,73 @@
   width: 84% !important;
   z-index: 30 !important;
 }
+
+/* stylelint-disable no-descending-specificity */
+
+/* Cell buttons on slides (0.2.6): move or delete the cell under the pointer.
+   They fade out when the pointer rests, so they are not on the projector while
+   the lecturer talks. */
+.reveal .sliveshow-cell-tools {
+  position: absolute;
+  z-index: 25;
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--jp-layout-color1);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 35%);
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.15s;
+}
+
+.reveal .sliveshow-cell-tools.sliveshow-shown {
+  opacity: 1;
+  visibility: visible;
+}
+
+.reveal .sliveshow-cell-tools button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--jp-ui-font-color1);
+  cursor: pointer;
+}
+
+.reveal .sliveshow-cell-tools button:hover,
+.reveal .sliveshow-cell-tools button:focus-visible {
+  background: var(--jp-layout-color3);
+}
+
+.reveal .sliveshow-toast {
+  position: absolute;
+  bottom: 24px;
+  left: 50%;
+  z-index: 30;
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 8px 14px;
+  border-radius: 6px;
+  background: var(--jp-inverse-layout-color1, #333);
+  color: var(--jp-ui-inverse-font-color1, #fff);
+  font-size: 15px;
+  transform: translateX(-50%);
+}
+
+.reveal .sliveshow-toast button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 700;
+  text-decoration: underline;
+  cursor: pointer;
+}
+/* stylelint-enable no-descending-specificity */

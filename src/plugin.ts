@@ -1,22 +1,35 @@
 import { JupyterFrontEnd } from '@jupyterlab/application';
-import { INotebookTracker, NotebookPanel } from '@jupyterlab/notebook';
+import type { MarkdownCell } from '@jupyterlab/cells';
+import {
+  INotebookTracker,
+  NotebookActions,
+  NotebookPanel
+} from '@jupyterlab/notebook';
 import { ILatexTypesetter } from '@jupyterlab/rendermime';
 import { ISettingRegistry } from '@jupyterlab/settingregistry';
 import { PLUGIN_ID, SlideType, Transition } from './constants';
 import { Cell, Slide, Subslide, Fragment } from './slideType';
-import {
-  ANIMATION_CLASS,
-  RENDERED_SELECTOR,
-  extractAnimateDiv,
-  findSanitizedLeftover,
-  IExtractedAnimation
-} from './notebookAnimate';
+import { RENDERED_SELECTOR } from './notebookAnimate';
 import {
   IDeckStylesheet,
   applyDeckStylesheet,
   readDeckStylesheet,
   stylesheetPath
 } from './deckStyle';
+import { createCellTools } from './cellTools';
+import {
+  captureAnchor,
+  fragmentIndexFor,
+  restoreAnchor,
+  scrollNodeIntoView
+} from './position';
+import {
+  IAnchor,
+  IPlacedAnimation,
+  ISlideshowSession,
+  WindowingMode
+} from './session';
+import { releaseAnimations, settleAnimation } from './slideAnimations';
 import Reveal from 'reveal.js';
 import 'reveal.js/dist/reveal.css';
 import '@svgdotjs/svg.js';
@@ -54,53 +67,6 @@ interface IRevealPluginSpec {
   /** Set false to keep the entry but skip loading it. */
   enabled?: boolean;
 }
-
-/**
- * One running slideshow.
- *
- * Everything that used to live in module-level variables is held here instead,
- * because a windowed slideshow means two notebook panels are in play at once
- * (the notebook you keep editing, and the second view that shows the deck) and
- * more than one deck can be open across notebooks.
- */
-interface ISlideshowSession {
-  /** Panel whose content node holds the Reveal container. */
-  deck: NotebookPanel;
-  /** Panel the presenter drives. Same as `deck` for a fullscreen slideshow. */
-  source: NotebookPanel;
-  /** True when the deck lives in a split panel instead of fullscreen. */
-  windowed: boolean;
-  reveal: Reveal.Api | null;
-  /** The `.reveal` element inserted into `deck.content.node`. */
-  container: HTMLElement | null;
-  /** Slide/Subslide/Fragment tree, kept for style clean-up on exit. */
-  layout: any[];
-  /** Cell index -> the `<section>` that cell ended up in. */
-  sections: Map<number, HTMLElement>;
-  /** Cell index -> that cell's node inside the deck, to scroll it into view. */
-  cellNodes: Map<number, HTMLElement>;
-  /**
-   * Set just before navigating backwards, so the slide we land on opens at
-   * its end rather than its start and reading up a long slide is continuous.
-   */
-  landAtBottom: boolean;
-  /** The deck panel's windowing mode before we turned it off. */
-  windowingMode: 'defer' | 'full' | 'none' | 'contentVisibility';
-  /** The deck panel's cell viewport, where cell nodes live outside a show. */
-  viewport: HTMLElement | null;
-  /** Signal disconnects, listener removals, timers. */
-  cleanups: Array<() => void>;
-  released: boolean;
-  rebuilding: boolean;
-  /** True while the presenter is driving the deck rather than the notebook. */
-  keysOwned: boolean;
-  /** Class on the deck's `.reveal` that confines its stylesheet to it. */
-  scope: string;
-  /** The notebook folder's stylesheet, scoped to this deck; null if none. */
-  stylesheet: IDeckStylesheet | null;
-}
-
-type WindowingMode = ISlideshowSession['windowingMode'];
 
 /**
  * Stands in for the observer JupyterLab 4.6 discards when a notebook leaves
@@ -298,7 +264,9 @@ const plugin = (
         .composite as Transition,
       reveal_plugins: (setting.get('reveal_plugins')?.composite ??
         []) as IRevealPluginSpec[],
-      stylesheet: String(setting.get('stylesheet')?.composite ?? '').trim()
+      stylesheet: String(setting.get('stylesheet')?.composite ?? '').trim(),
+      cell_tools: setting.get('cell_tools')?.composite !== false,
+      edit_beside: setting.get('edit_beside')?.composite === true
     };
   };
 
@@ -364,6 +332,26 @@ const plugin = (
           'Open the slides beside the notebook, starting at the slide that holds the selected cell.',
         isEnabled: canStart,
         execute: () => start('current', true)
+      });
+
+      // Slides beside the notebook are read-only by default, so that a stray
+      // key cannot change the lecture. This makes them behave like the
+      // full-screen ones, where cells can be edited and run on the slide.
+      commands.addCommand('slideshow:toggle-editing', {
+        label: 'Allow editing on slides beside notebook',
+        caption:
+          'Edit and run cells on the slides themselves. Full-screen slides always allow it.',
+        isEnabled: () => !!activeSession()?.windowed,
+        isToggled: () => {
+          const session = activeSession();
+          return !!session?.windowed && session.editing;
+        },
+        execute: () => {
+          const session = activeSession();
+          if (session?.windowed) {
+            setEditing(session, !session.editing);
+          }
+        }
       });
 
       commands.addCommand('slideshow:refresh', {
@@ -599,6 +587,16 @@ const plugin = (
       layout: [],
       sections: new Map<number, HTMLElement>(),
       cellNodes: new Map<number, HTMLElement>(),
+      cellIds: new Map<number, string>(),
+      animations: new Map<HTMLElement, IPlacedAnimation>(),
+      fragmentIndex: new WeakMap<Element, string | null>(),
+      follow: null,
+      clicked: null,
+      tools: null,
+      chalkboard: false,
+      editing: windowed && csSettings.edit_beside === true,
+      leaveSlideMode: null,
+      dropKeyGuard: null,
       landAtBottom: false,
       windowingMode: deck.content.notebookConfig.windowingMode,
       viewport: null,
@@ -623,6 +621,8 @@ const plugin = (
     }
 
     watchStylesheet(session);
+    watchCells(session);
+    wireDeleteKey(session);
     if (windowed) {
       wireWindowedSession(session);
       // Give the focus back to the notebook. The deck stays on screen and
@@ -644,45 +644,70 @@ const plugin = (
   };
 
   /**
+   * Follow cells that are added, deleted or moved while presenting - by hand,
+   * by another person, or by an AI agent such as Hermes.
+   *
+   * Text edits and outputs need none of this: the cells on the slides are the
+   * notebook's own (or, beside the notebook, a second view of them) and update
+   * themselves.
+   */
+  const watchCells = (session: ISlideshowSession): void => {
+    const cells = session.source.context.model.cells;
+    let timer: number | null = null;
+    const onCellsChanged = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
+      timer = window.setTimeout(() => {
+        timer = null;
+        if (session.rebuilding) {
+          onCellsChanged(); // changed again meanwhile: go once more after it
+          return;
+        }
+        void syncDeck(session);
+      }, 250);
+    };
+    cells.changed.connect(onCellsChanged);
+    session.cleanups.push(() => {
+      cells.changed.disconnect(onCellsChanged);
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
+    });
+  };
+
+  /**
    * Connect a windowed deck to the notebook beside it.
    *
-   * Three links: selecting a cell on the left moves the deck to that slide;
-   * adding or deleting cells rebuilds the deck (text edits and outputs need no
-   * rebuild — both views render the same cell models); and closing either tab
-   * tears the session down.
+   * Two links: selecting a cell on the left moves the deck to that slide, and
+   * closing either tab tears the session down.
    */
   const wireWindowedSession = (session: ISlideshowSession): void => {
     trackKeyOwnership(session);
     const notebook = session.source.content;
 
+    // Go by the cell, not by its number: adding a cell above the selected one
+    // renumbers it, which is reported as a change of selection although the
+    // presenter is still on the same cell.
+    let selected = notebook.activeCell?.model.id;
     const onActiveCellChanged = () => {
-      if (!session.rebuilding) {
-        gotoCell(session, notebook.activeCellIndex);
+      const id = notebook.activeCell?.model.id;
+      if (!id || id === selected) {
+        return;
+      }
+      selected = id;
+      const index = notebook.activeCellIndex;
+      if (session.cellIds.get(index) === id && !session.rebuilding) {
+        gotoCell(session, index);
+      } else {
+        // Not on the slides yet, or not at that number: `syncDeck` is due.
+        session.follow = id;
       }
     };
     notebook.activeCellChanged.connect(onActiveCellChanged);
     session.cleanups.push(() =>
       notebook.activeCellChanged.disconnect(onActiveCellChanged)
     );
-
-    const cells = session.source.context.model.cells;
-    let rebuildTimer: number | null = null;
-    const onCellsChanged = () => {
-      if (rebuildTimer !== null) {
-        window.clearTimeout(rebuildTimer);
-      }
-      rebuildTimer = window.setTimeout(() => {
-        rebuildTimer = null;
-        void refreshSession(session);
-      }, 500);
-    };
-    cells.changed.connect(onCellsChanged);
-    session.cleanups.push(() => {
-      cells.changed.disconnect(onCellsChanged);
-      if (rebuildTimer !== null) {
-        window.clearTimeout(rebuildTimer);
-      }
-    });
 
     const onDeckDisposed = () => releaseSession(session);
     session.deck.disposed.connect(onDeckDisposed);
@@ -764,8 +789,23 @@ const plugin = (
    * fragment is silent. The order written here is the DOM order Reveal uses
    * anyway, so nothing else changes.
    */
-  const indexFragments = (section: HTMLElement): void => {
+  const indexFragments = (
+    session: ISlideshowSession,
+    section: HTMLElement
+  ): void => {
+    const known = session.fragmentIndex;
     Array.from(section.querySelectorAll('.fragment')).forEach((el, i) => {
+      // Reveal overwrites the attribute with numbers of its own. When a slide
+      // is put together again after a cell was added to it, those are out of
+      // date: go back to what the author wrote, if anything, and count anew.
+      const original = known.get(el);
+      if (original === undefined) {
+        known.set(el, el.getAttribute('data-fragment-index'));
+      } else if (original === null) {
+        el.removeAttribute('data-fragment-index');
+      } else {
+        el.setAttribute('data-fragment-index', original);
+      }
       if (!el.hasAttribute('data-fragment-index')) {
         el.setAttribute('data-fragment-index', String(i));
       }
@@ -828,6 +868,7 @@ const plugin = (
   };
 
   const applySlideMode = (session: ISlideshowSession): void => {
+    session.leaveSlideMode?.();
     const notebook = session.deck.content;
     const node = notebook.node;
     node.classList.remove('jp-Notebook');
@@ -875,30 +916,39 @@ const plugin = (
       event.stopPropagation();
       event.preventDefault();
     };
-    session.container?.addEventListener('dblclick', swallowDoubleClick, true);
+    const container = session.container;
+    container?.addEventListener('dblclick', swallowDoubleClick, true);
 
-    if (node.dataset.sliveshowSlideMode === 'on') {
-      // Rebuilt deck: the way back is already registered, but the guard and
-      // the observer above were re-created, so hand them their own teardown.
-      node.removeEventListener('focusin', refuseFocus, true);
-      node.addEventListener('focusin', refuseFocus, true);
-      session.cleanups.push(() => lockNewEditors.disconnect());
-      return;
-    }
-    node.dataset.sliveshowSlideMode = 'on';
-    session.cleanups.push(() => {
+    session.leaveSlideMode = () => {
+      session.leaveSlideMode = null;
       node.classList.add('jp-Notebook');
       node.classList.remove(SLIDE_MODE_CLASS);
-      delete node.dataset.sliveshowSlideMode;
       node.removeEventListener('focusin', refuseFocus, true);
       lockNewEditors.disconnect();
+      container?.removeEventListener('dblclick', swallowDoubleClick, true);
       setDeckEditable(notebook, true);
-      session.container?.removeEventListener(
-        'dblclick',
-        swallowDoubleClick,
-        true
-      );
-    });
+    };
+  };
+
+  /**
+   * Choose between slide mode (read-only, the default beside the notebook) and
+   * the rules of a full-screen deck: cells can be edited and run, and letters
+   * typed outside an editor still belong to the slideshow.
+   */
+  const applyInputMode = (session: ISlideshowSession): void => {
+    if (session.windowed && !session.editing) {
+      session.dropKeyGuard?.();
+      applySlideMode(session);
+    } else {
+      session.leaveSlideMode?.();
+      guardDeckKeys(session);
+    }
+  };
+
+  const setEditing = (session: ISlideshowSession, editing: boolean): void => {
+    session.editing = editing;
+    applyInputMode(session);
+    commands.notifyCommandChanged('slideshow:toggle-editing');
   };
 
   /**
@@ -986,10 +1036,11 @@ const plugin = (
    * a cell), Tab, anything typed into an editor or a form field, and I, so
    * that I, I can still interrupt a cell that will not finish.
    *
-   * The deck beside the notebook needs none of this: slide mode takes the
-   * notebook's shortcuts out of play there.
+   * The deck beside the notebook needs this only while editing on the slides is
+   * allowed: slide mode takes the notebook's shortcuts out of play there.
    */
   const guardDeckKeys = (session: ISlideshowSession): void => {
+    session.dropKeyGuard?.();
     const deckNode = session.deck.content.node;
     const onKeyDown = (event: KeyboardEvent): void => {
       const target = event.target as HTMLElement | null;
@@ -1007,9 +1058,96 @@ const plugin = (
       event.preventDefault();
     };
     document.addEventListener('keydown', onKeyDown, true);
-    session.cleanups.push(() =>
-      document.removeEventListener('keydown', onKeyDown, true)
-    );
+    session.dropKeyGuard = () => {
+      session.dropKeyGuard = null;
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  };
+
+  /** Index of the cell drawn at `node` in the deck; -1 when it is gone. */
+  const cellIndexOf = (session: ISlideshowSession, node: Element): number =>
+    session.deck.content.widgets.findIndex(cell => cell.node === node);
+
+  /**
+   * Move or delete a cell from its slide.
+   *
+   * These are the notebook's own actions, so its undo covers them; the slides
+   * follow through `watchCells`.
+   */
+  const editCell = (
+    session: ISlideshowSession,
+    node: Element,
+    action: 'up' | 'down' | 'delete'
+  ): void => {
+    const index = cellIndexOf(session, node);
+    const notebook = session.source.content;
+    if (index < 0 || !notebook.model) {
+      return;
+    }
+    const count = notebook.widgets.length;
+    session.follow =
+      action === 'delete' ? null : notebook.widgets[index].model.id;
+    notebook.deselectAll();
+    notebook.activeCellIndex = index;
+    if (action === 'up') {
+      NotebookActions.moveUp(notebook);
+    } else if (action === 'down') {
+      NotebookActions.moveDown(notebook);
+    } else {
+      NotebookActions.deleteCells(notebook);
+      if (notebook.widgets.length < count) {
+        session.tools?.showUndo(() => NotebookActions.undo(notebook));
+      }
+    }
+  };
+
+  /**
+   * D, D deletes the cell that was clicked last, as it does in the notebook.
+   *
+   * Only a cell on the slide on screen, and only without the chalkboard, which
+   * uses D to download its drawings.
+   */
+  const wireDeleteKey = (session: ISlideshowSession): void => {
+    let last = 0;
+    const onKeyDown = (event: KeyboardEvent): void => {
+      const target = event.target as HTMLElement | null;
+      if (
+        event.key.toLowerCase() !== 'd' ||
+        event.repeat ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey ||
+        !session.keysOwned ||
+        session.chalkboard ||
+        !target ||
+        isTyping(target)
+      ) {
+        last = 0;
+        return;
+      }
+      const cell = session.clicked;
+      if (!cell || !session.reveal?.getCurrentSlide()?.contains(cell)) {
+        return;
+      }
+      if (event.timeStamp - last < 600) {
+        last = 0;
+        editCell(session, cell, 'delete');
+      } else {
+        last = event.timeStamp;
+      }
+    };
+    const onPointerDown = (event: Event): void => {
+      const target = event.target as Element | null;
+      if (session.container?.contains(target)) {
+        session.clicked = target?.closest?.('.jp-Cell') ?? session.clicked;
+      }
+    };
+    document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    session.cleanups.push(() => {
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+    });
   };
 
   /** Read the notebook folder's stylesheet for `session`, if it has one. */
@@ -1083,21 +1221,208 @@ const plugin = (
     startIndex = 0
   ): Promise<void> => {
     const panel = session.deck;
-    session.layout = [];
-    session.sections = new Map<number, HTMLElement>();
-    session.cellNodes = new Map<number, HTMLElement>();
-    const slides: any[] = [];
+    session.animations = new Map<HTMLElement, IPlacedAnimation>();
 
     await panel.context.ready;
     session.stylesheet = await readStylesheet(session);
     await miscStyles(session, true);
 
-    const cells = await getCells(panel);
+    const slides = layOutSlides(session, await getCells(panel));
+
+    const revealContainer = document.createElement('div');
+    revealContainer.className = `reveal ${session.scope}`;
+    if (session.windowed) {
+      revealContainer.classList.add(WINDOWED_CLASS);
+    }
+    // Before Reveal and the Animate plugin measure anything, so a stylesheet
+    // that resizes the slides is already in force when they do.
+    applyDeckStylesheet(revealContainer, session.stylesheet);
+    const revealSlides = document.createElement('div');
+    revealSlides.className = 'slides';
+    for (let i = 0; i < slides.length; i++) {
+      revealSlides.appendChild(slides[i]);
+    }
+    revealContainer.appendChild(revealSlides);
+    panel.content.node.insertBefore(
+      revealContainer,
+      panel.content.node.firstChild
+    );
+    session.container = revealContainer;
+    keepAnimationsInPlace(session, revealSlides);
+    // Typeset math inside injected animation blocks. Their content was
+    // re-read from the raw cell source (sanitizer bypass), so MathJax
+    // has never seen it. The MathJax 4 typesetter outputs SVG carrying
+    // data-latex attributes (and \class/\cssId names), which the
+    // Animate plugin targets via mj[...] / CSS selectors — this is what
+    // makes math animation work in a plain markdown cell. Must happen
+    // after the container is in the DOM (font metrics) and before
+    // Reveal initializes the Animate plugin.
+    typesetAnimations(
+      Array.from(session.animations.values()).map(placed => placed.div)
+    );
+    // Third-party Reveal plugins (chalkboard, menu, ...) are fetched
+    // now so their globals exist before Reveal initializes. Their
+    // config is spread first so the settings below stay authoritative
+    // — disableLayout in particular is load-bearing for our layout.
+    const external = await loadRevealPlugins(csSettings.reveal_plugins);
+    session.chalkboard =
+      !!window.RevealChalkboard &&
+      external.plugins.includes(window.RevealChalkboard);
+    // Two of these are real Reveal options that its bundled type definitions
+    // do not describe (`animate`, which the Animate plugin reads, and the
+    // keyCode -> callback form of `keyboard`), so the literal is typed loosely
+    // here rather than sprinkled with directives that shift as options change.
+    const revealOptions: Record<string, unknown> = {
+      ...external.config,
+      animate: {
+        autoplay: true
+      },
+      plugins: [
+        window.RevealLoadContent,
+        window.RevealAnimate,
+        ...external.plugins
+      ],
+      transition: csSettings.default_transition || 'slide',
+      // Fix (A1): disable Reveal's auto-scaling/centering so the slideshow
+      // behaves like a normal page. Otherwise Reveal scales content to fit
+      // the viewport, so browser zoom (Cmd +/-) couldn't enlarge content and
+      // only ballooned the fixed nav arrows, and zoom-out didn't reset.
+      // Layout/centering is handled by our own CSS in style/base.css.
+      disableLayout: true,
+      // A windowed deck shares the page with a notebook the presenter is
+      // typing in, and Reveal binds its keyboard shortcuts to the document, so
+      // without this every key pressed on the left would also drive the
+      // slides. Ownership follows the last click: click the deck and the keys
+      // are the deck's (Reveal's navigation, chalkboard's C and B), click the
+      // notebook and they are the notebook's.
+      //
+      // The earlier version of this also returned false whenever the caret sat
+      // in an editor. That killed the deck's keyboard the moment a slide was
+      // clicked, because clicking a cell focuses CodeMirror — which is why
+      // chalkboard's C worked until the first click and never again
+      // (Prof. Chan, 21/9). Slide mode now keeps editors out of the way
+      // instead, so focus is no longer the wrong thing to test.
+      keyboardCondition: session.windowed ? () => session.keysOwned : null,
+      // Down and up scroll a slide that overflows before they leave it; see
+      // scrollBeforeNavigating(). Everything else keeps Reveal's own binding.
+      keyboard: {
+        38: () => scrollBeforeNavigating(session, false),
+        40: () => scrollBeforeNavigating(session, true)
+      }
+    };
+    const reveal = new Reveal(revealContainer, revealOptions);
+    session.reveal = reveal;
+
+    await reveal.initialize();
+
+    // Fix (A2): reset scroll to top only on an actual slide change.
+    // Reveal's native `slidechanged` event fires once per navigation,
+    // unlike the previous MutationObserver which reset scrollTop on
+    // every class mutation (fragments, Animate-plugin layout calls) and
+    // so kept yanking the slide back to the top while the user scrolled.
+    reveal.on('slidechanged', (event: any) => {
+      const current = event?.currentSlide as HTMLElement | undefined;
+      if (!current) {
+        return;
+      }
+      if (session.landAtBottom) {
+        // Arrived by scrolling up off the top of the slide below, so open
+        // this one at its end and carry on reading upwards.
+        current.scrollTop = current.scrollHeight;
+        return;
+      }
+      current.scrollTop = 0;
+      // For vertical (sub-slide) stacks the scrollable element is the
+      // parent <section>, so reset that too.
+      const parent = current.parentElement;
+      if (parent && parent.tagName === 'SECTION') {
+        parent.scrollTop = 0;
+      }
+    });
+
+    wireScrollControls(session);
+
+    // Down reveals the slide's next fragment before it moves on (Reveal's own
+    // rule). On a slide taller than the panel that fragment can appear below
+    // the fold, so the presenter presses down and sees nothing happen — the
+    // same complaint as the arrows not scrolling. Follow each one as it opens.
+    reveal.on('fragmentshown', (event: any) => {
+      const fragment = event?.fragment as HTMLElement | undefined;
+      const current = reveal.getCurrentSlide() as HTMLElement | undefined;
+      if (fragment && current) {
+        requestAnimationFrame(() => scrollNodeIntoView(current, fragment));
+      }
+    });
+
+    applyInputMode(session);
+    if (session.windowed) {
+      trackDeckGeometry(session);
+    }
+    session.tools = createCellTools(revealContainer, {
+      hover: csSettings.cell_tools !== false,
+      isEditable: node => cellIndexOf(session, node) >= 0,
+      onAction: (node, action) => editCell(session, node, action)
+    });
+    reveal.on('slidechanged', () => session.tools?.hide());
+
+    if (mode === 'first') {
+      reveal.slide(0);
+    } else {
+      gotoCell(session, startIndex);
+    }
+  };
+
+  /**
+   * Show a Markdown cell the way it reads, not as source.
+   *
+   * JupyterLab opens an empty Markdown cell in its editor and leaves it there,
+   * so a cell that is added first and filled in afterwards - by an agent, or
+   * in the notebook beside the slides - would keep showing raw Markdown. A
+   * cell that is being typed in is left alone.
+   */
+  const renderMarkdown = (cell: MarkdownCell): void => {
+    if (
+      !cell.isDisposed &&
+      !cell.rendered &&
+      cell.model.sharedModel.getSource().trim() &&
+      !cell.node.contains(document.activeElement)
+    ) {
+      cell.rendered = true;
+    }
+  };
+
+  /**
+   * `renderMarkdown` for a cell whose text changes while it is on a slide.
+   *
+   * Connected with the cell as `this`, so that laying the slides out again
+   * does not connect it twice. The class is only there during the show.
+   */
+  const onMarkdownFilled = function (this: MarkdownCell): void {
+    if (this.node.closest('.slide-container')) {
+      renderMarkdown(this);
+    }
+  };
+
+  /** Group `cells` into slides and build the `<section>` of each. */
+  const layOutSlides = (
+    session: ISlideshowSession,
+    cells: any[]
+  ): HTMLElement[] => {
+    const slides: HTMLElement[] = [];
+    session.layout = [];
+    session.sections = new Map<number, HTMLElement>();
+    session.cellNodes = new Map<number, HTMLElement>();
+    session.cellIds = new Map<number, string>();
     const layout = session.layout;
     /** Speaker-note text gathered for each slide, keyed by its layout item. */
     const notesFor = new Map<any, string[]>();
 
     cells.forEach((cell, index) => {
+      session.cellIds.set(index, cell.model.id);
+      if (cell.model.type === 'markdown') {
+        renderMarkdown(cell);
+        cell.model.contentChanged.connect(onMarkdownFilled, cell);
+      }
       const slideType = cell.model.metadata.slideshow?.slide_type;
       const transition = cell.model.metadata.slideshow?.transition;
       const transitionOut = cell.model.metadata.slideshow?.transition_out;
@@ -1216,162 +1541,24 @@ const plugin = (
         slideOuter.style.transitionDuration = `${layout[i].transitionDuration}s`;
         const slideInner = document.createElement('section');
         slideOuter.appendChild(slideInner);
-        addToRevealSlide(slideInner, layout[i]);
+        addToRevealSlide(session, slideInner, layout[i]);
         mapCellsToSection(session, layout[i], slideInner);
         applyAudioMetadata(slideInner, layout[i].cell);
         attachNotes(slideInner, notesFor.get(layout[i]) ?? []);
-        indexFragments(slideInner);
+        indexFragments(session, slideInner);
         slides.push(slideOuter);
       } else if (layout[i] instanceof Subslide) {
         const subslide = document.createElement('section');
-        addToRevealSlide(subslide, layout[i]);
+        addToRevealSlide(session, subslide, layout[i]);
         mapCellsToSection(session, layout[i], subslide);
         applyAudioMetadata(subslide, layout[i].cell);
         attachNotes(subslide, notesFor.get(layout[i]) ?? []);
-        indexFragments(subslide);
+        indexFragments(session, subslide);
         slides[slides.length - 1].appendChild(subslide);
       }
     }
 
-    const revealContainer = document.createElement('div');
-    revealContainer.className = `reveal ${session.scope}`;
-    if (session.windowed) {
-      revealContainer.classList.add(WINDOWED_CLASS);
-    }
-    // Before Reveal and the Animate plugin measure anything, so a stylesheet
-    // that resizes the slides is already in force when they do.
-    applyDeckStylesheet(revealContainer, session.stylesheet);
-    const revealSlides = document.createElement('div');
-    revealSlides.className = 'slides';
-    for (let i = 0; i < slides.length; i++) {
-      revealSlides.appendChild(slides[i]);
-    }
-    revealContainer.appendChild(revealSlides);
-    panel.content.node.insertBefore(
-      revealContainer,
-      panel.content.node.firstChild
-    );
-    session.container = revealContainer;
-    // Typeset math inside injected animation blocks. Their content was
-    // re-read from the raw cell source (sanitizer bypass), so MathJax
-    // has never seen it. The MathJax 4 typesetter outputs SVG carrying
-    // data-latex attributes (and \class/\cssId names), which the
-    // Animate plugin targets via mj[...] / CSS selectors — this is what
-    // makes math animation work in a plain markdown cell. Must happen
-    // after the container is in the DOM (font metrics) and before
-    // Reveal initializes the Animate plugin.
-    if (typesetter) {
-      revealSlides.querySelectorAll('[data-animate]').forEach(el => {
-        try {
-          typesetter.typeset(el as HTMLElement);
-        } catch (e) {
-          console.warn('sliveshow: MathJax typeset failed:', e);
-        }
-      });
-    }
-    // Third-party Reveal plugins (chalkboard, menu, ...) are fetched
-    // now so their globals exist before Reveal initializes. Their
-    // config is spread first so the settings below stay authoritative
-    // — disableLayout in particular is load-bearing for our layout.
-    const external = await loadRevealPlugins(csSettings.reveal_plugins);
-    // Two of these are real Reveal options that its bundled type definitions
-    // do not describe (`animate`, which the Animate plugin reads, and the
-    // keyCode -> callback form of `keyboard`), so the literal is typed loosely
-    // here rather than sprinkled with directives that shift as options change.
-    const revealOptions: Record<string, unknown> = {
-      ...external.config,
-      animate: {
-        autoplay: true
-      },
-      plugins: [
-        window.RevealLoadContent,
-        window.RevealAnimate,
-        ...external.plugins
-      ],
-      transition: csSettings.default_transition || 'slide',
-      // Fix (A1): disable Reveal's auto-scaling/centering so the slideshow
-      // behaves like a normal page. Otherwise Reveal scales content to fit
-      // the viewport, so browser zoom (Cmd +/-) couldn't enlarge content and
-      // only ballooned the fixed nav arrows, and zoom-out didn't reset.
-      // Layout/centering is handled by our own CSS in style/base.css.
-      disableLayout: true,
-      // A windowed deck shares the page with a notebook the presenter is
-      // typing in, and Reveal binds its keyboard shortcuts to the document, so
-      // without this every key pressed on the left would also drive the
-      // slides. Ownership follows the last click: click the deck and the keys
-      // are the deck's (Reveal's navigation, chalkboard's C and B), click the
-      // notebook and they are the notebook's.
-      //
-      // The earlier version of this also returned false whenever the caret sat
-      // in an editor. That killed the deck's keyboard the moment a slide was
-      // clicked, because clicking a cell focuses CodeMirror — which is why
-      // chalkboard's C worked until the first click and never again
-      // (Prof. Chan, 21/9). Slide mode now keeps editors out of the way
-      // instead, so focus is no longer the wrong thing to test.
-      keyboardCondition: session.windowed ? () => session.keysOwned : null,
-      // Down and up scroll a slide that overflows before they leave it; see
-      // scrollBeforeNavigating(). Everything else keeps Reveal's own binding.
-      keyboard: {
-        38: () => scrollBeforeNavigating(session, false),
-        40: () => scrollBeforeNavigating(session, true)
-      }
-    };
-    const reveal = new Reveal(revealContainer, revealOptions);
-    session.reveal = reveal;
-
-    await reveal.initialize();
-
-    // Fix (A2): reset scroll to top only on an actual slide change.
-    // Reveal's native `slidechanged` event fires once per navigation,
-    // unlike the previous MutationObserver which reset scrollTop on
-    // every class mutation (fragments, Animate-plugin layout calls) and
-    // so kept yanking the slide back to the top while the user scrolled.
-    reveal.on('slidechanged', (event: any) => {
-      const current = event?.currentSlide as HTMLElement | undefined;
-      if (!current) {
-        return;
-      }
-      if (session.landAtBottom) {
-        // Arrived by scrolling up off the top of the slide below, so open
-        // this one at its end and carry on reading upwards.
-        current.scrollTop = current.scrollHeight;
-        return;
-      }
-      current.scrollTop = 0;
-      // For vertical (sub-slide) stacks the scrollable element is the
-      // parent <section>, so reset that too.
-      const parent = current.parentElement;
-      if (parent && parent.tagName === 'SECTION') {
-        parent.scrollTop = 0;
-      }
-    });
-
-    wireScrollControls(session);
-
-    // Down reveals the slide's next fragment before it moves on (Reveal's own
-    // rule). On a slide taller than the panel that fragment can appear below
-    // the fold, so the presenter presses down and sees nothing happen — the
-    // same complaint as the arrows not scrolling. Follow each one as it opens.
-    reveal.on('fragmentshown', (event: any) => {
-      const fragment = event?.fragment as HTMLElement | undefined;
-      const current = reveal.getCurrentSlide() as HTMLElement | undefined;
-      if (fragment && current) {
-        requestAnimationFrame(() => scrollNodeIntoView(current, fragment));
-      }
-    });
-
-    if (session.windowed) {
-      applySlideMode(session);
-      trackDeckGeometry(session);
-    } else {
-      guardDeckKeys(session);
-    }
-
-    if (mode === 'first') {
-      reveal.slide(0);
-    } else {
-      gotoCell(session, startIndex);
-    }
+    return slides;
   };
 
   /**
@@ -1422,67 +1609,6 @@ const plugin = (
     return down
       ? el.scrollTop + el.clientHeight < el.scrollHeight - 2
       : el.scrollTop > 2;
-  };
-
-  /**
-   * How many fragments of `section` have to be shown for `node` to be readable.
-   *
-   * A cell marked "fragment" becomes a `.fragment`, which Reveal keeps hidden
-   * until it is stepped through. Jumping to a slide without also stepping its
-   * fragments therefore lands on a slide that looks empty or half-written —
-   * the "Generations of programming languages" slide in the lecture is five
-   * fragments under one heading, so it showed the heading and nothing else.
-   *
-   * Returns the index to pass to `Reveal.slide()`: -1 for "none of them".
-   */
-  const fragmentIndexFor = (
-    section: HTMLElement,
-    node: HTMLElement | undefined
-  ): number => {
-    const fragments = Array.from(
-      section.querySelectorAll('.fragment')
-    ) as HTMLElement[];
-    if (!fragments.length) {
-      return -1;
-    }
-    if (!node) {
-      return fragments.length - 1;
-    }
-    let index = -1;
-    fragments.forEach((fragment, i) => {
-      const atOrBefore =
-        fragment === node ||
-        fragment.contains(node) ||
-        // eslint-disable-next-line no-bitwise
-        (fragment.compareDocumentPosition(node) &
-          Node.DOCUMENT_POSITION_FOLLOWING) !==
-          0;
-      if (atOrBefore) {
-        const declared = Number(fragment.getAttribute('data-fragment-index'));
-        index = Math.max(index, Number.isNaN(declared) ? i : declared);
-      }
-    });
-    return index;
-  };
-
-  /** Scroll `section` so `node` is in view, without moving the page. */
-  const scrollNodeIntoView = (
-    section: HTMLElement,
-    node: HTMLElement | undefined
-  ): void => {
-    if (!node || section.scrollHeight <= section.clientHeight + 2) {
-      return;
-    }
-    const target = node.getBoundingClientRect();
-    const frame = section.getBoundingClientRect();
-    if (target.top >= frame.top && target.bottom <= frame.bottom) {
-      return;
-    }
-    const delta = target.top - frame.top - 16;
-    section.scrollTop = Math.max(
-      0,
-      Math.min(delta + section.scrollTop, section.scrollHeight)
-    );
   };
 
   /**
@@ -1593,35 +1719,99 @@ const plugin = (
   };
 
   /**
-   * Rebuild the deck from the notebook as it is now, keeping the position.
+   * Bring the slides in line with the notebook after cells were added, moved
+   * or deleted, without leaving the slide on screen.
    *
-   * Text edits and outputs need no rebuild: both views render the same cell
-   * models, so they update themselves. Adding, deleting or moving a cell does
-   * need one, because the deck holds cell nodes it has already grouped into
-   * slides.
+   * The show itself keeps running: only the `<section>`s are put together
+   * again, from the same live cells, so the chalkboard's drawings, the
+   * animations and the outputs all stay as they are. If anything goes wrong
+   * the deck is rebuilt from scratch.
    */
-  const refreshSession = async (session: ISlideshowSession): Promise<void> => {
+  const syncDeck = async (session: ISlideshowSession): Promise<void> => {
+    const reveal = session.reveal;
+    const holder = session.container?.querySelector('.slides');
+    if (session.released || session.rebuilding || !reveal || !holder) {
+      return;
+    }
+    session.rebuilding = true;
+    const anchor = captureAnchor(session);
+    const notebook = session.deck.content;
+    const focused =
+      !!document.activeElement &&
+      notebook.node.contains(document.activeElement);
+    const typing = focused && notebook.mode === 'edit';
+    let failed = false;
+    try {
+      const cells = await getCells(session.deck);
+      if (session.released) {
+        return;
+      }
+      session.tools?.hide();
+      registerCells(session.deck);
+      const slides = layOutSlides(session, cells);
+      holder.replaceChildren(...slides);
+      // Cells that are not on any slide do not show behind the deck either.
+      cells.forEach(cell => {
+        if (cell.node.parentElement === session.viewport) {
+          cell.node.remove();
+        }
+      });
+      const nodes = new Set(cells.map(cell => cell.node));
+      session.animations.forEach((_, node) => {
+        if (!nodes.has(node)) {
+          session.animations.delete(node);
+        }
+      });
+      animateNewDrawings(session);
+      reveal.sync();
+      restoreAnchor(session, anchor);
+      if (focused) {
+        // Moving a cell in the page takes the focus out of it.
+        const cell = notebook.activeCell;
+        if (typing && !session.leaveSlideMode) {
+          cell?.editor?.focus();
+        } else {
+          cell?.node.focus({ preventScroll: true });
+        }
+      }
+    } catch (e) {
+      failed = true;
+      console.warn('sliveshow: could not update the slides in place', e);
+    } finally {
+      session.rebuilding = false;
+    }
+    if (failed) {
+      await refreshSession(session, anchor);
+    }
+  };
+
+  /** Rebuild the deck from scratch, keeping the position. */
+  const refreshSession = async (
+    session: ISlideshowSession,
+    anchor: IAnchor = captureAnchor(session)
+  ): Promise<void> => {
     if (session.released || session.rebuilding || !session.reveal) {
       return;
     }
     session.rebuilding = true;
-    let position = { h: 0, v: 0 };
-    try {
-      const indices = session.reveal.getIndices();
-      position = { h: indices.h ?? 0, v: indices.v ?? 0 };
-    } catch (e) {
-      // no current slide; start from the top
-    }
     try {
       await teardownDeck(session);
       await buildDeck(session, 'first');
-      session.reveal?.slide(position.h, position.v);
+      restoreAnchor(session, anchor);
     } catch (e) {
       console.error('sliveshow: could not rebuild the slides');
       console.error(e);
     } finally {
       session.rebuilding = false;
     }
+  };
+
+  /** Take away the input rules and buttons that came with a deck. */
+  const dropControls = (session: ISlideshowSession): void => {
+    session.leaveSlideMode?.();
+    session.dropKeyGuard?.();
+    session.tools?.dispose();
+    session.tools = null;
   };
 
   /** Destroy Reveal and put the deck panel back to being a notebook. */
@@ -1632,11 +1822,15 @@ const plugin = (
       console.warn('sliveshow: Reveal.destroy failed', e);
     }
     session.reveal = null;
+    dropControls(session);
     if (session.deck.isDisposed) {
       session.container = null;
       return;
     }
+    const animations = session.animations;
+    session.animations = new Map<HTMLElement, IPlacedAnimation>();
     await clearAll(session);
+    releaseAnimations(animations);
     const container = session.container;
     if (container && container.parentElement) {
       container.parentElement.removeChild(container);
@@ -1664,6 +1858,7 @@ const plugin = (
       }
     });
     session.cleanups = [];
+    dropControls(session);
     try {
       session.reveal?.destroy();
     } catch (e) {
@@ -1674,8 +1869,14 @@ const plugin = (
 
   /** End a slideshow: restore the notebook, or close the side panel. */
   const exitSession = async (session: ISlideshowSession): Promise<void> => {
-    const { windowed, deck } = session;
+    const { windowed, deck, source } = session;
     const alreadyReleased = session.released;
+    // Beside the notebook, the notebook is where the presenter works; move it
+    // only when they were driving the slides.
+    const back =
+      alreadyReleased || (windowed && !session.keysOwned)
+        ? -1
+        : cellToReturnTo(session);
     releaseSession(session);
     if (alreadyReleased) {
       return;
@@ -1687,6 +1888,7 @@ const plugin = (
       if (!deck.isDisposed) {
         deck.dispose();
       }
+      await returnToCell(source, back);
       return;
     }
 
@@ -1698,65 +1900,158 @@ const plugin = (
       }
     }
     await teardownDeck(session);
+    await returnToCell(source, back);
   };
 
   /**
-   * Put the raw animation block where it belongs inside a rendered markdown
-   * cell, leaving the rest of the cell untouched.
-   *
-   * Three possible targets, in order of confidence:
-   *  1. the container the notebook-view plugin already injected — it marks
-   *     exactly where the block goes, and swapping it also hands the block
-   *     over from the standalone driver to Reveal's Animate plugin;
-   *  2. whatever JupyterLab's sanitizer left of the block;
-   *  3. nothing recognisable — append, so the animation is at least present.
+   * The cell to select when the show ends: the active one if it is on the
+   * slide on screen, else the last one of that slide revealed so far.
    */
-  const placeAnimationInCell = (
-    cellNode: HTMLElement,
-    extracted: IExtractedAnimation
-  ): void => {
-    // Reveal fades anything classed `fragment` to opacity 0 until its step,
-    // and for SVG that CSS beats the attributes svg.js animates — so an
-    // element that is both a fragment and animated simply never appears
-    // (Prof. Chan, 21/9). `.custom` is Reveal's own opt-out from that fade;
-    // add it so the animation owns the element's opacity, and let the config's
-    // `setup` block decide what it looks like before its step runs.
-    extracted.div
-      .querySelectorAll('.fragment')
-      .forEach(el => el.classList.add('custom'));
-
-    const injected = cellNode.querySelector(`.${ANIMATION_CLASS}`);
-    if (injected) {
-      injected.replaceWith(extracted.div);
-    } else {
-      const rendered = cellNode.querySelector(
-        RENDERED_SELECTOR
-      ) as HTMLElement | null;
-      const leftover = rendered
-        ? findSanitizedLeftover(rendered, extracted.kind)
-        : null;
-      if (leftover) {
-        leftover.replaceWith(extracted.div);
-      } else {
-        (rendered ?? cellNode).appendChild(extracted.div);
-      }
+  const cellToReturnTo = (session: ISlideshowSession): number => {
+    const current = session.reveal?.getCurrentSlide() as
+      HTMLElement | undefined;
+    const active = session.deck.content.activeCellIndex;
+    if (!current || session.sections.get(active) === current) {
+      return current ? active : -1;
     }
+    let first = -1;
+    let shown = -1;
+    session.sections.forEach((section, index) => {
+      if (section !== current) {
+        return;
+      }
+      first = first < 0 ? index : Math.min(first, index);
+      const fragment = session.cellNodes.get(index)?.closest('.fragment');
+      if (fragment?.classList.contains('visible')) {
+        shown = Math.max(shown, index);
+      }
+    });
+    return shown < 0 ? first : shown;
+  };
 
-    // Leave exactly one animation in the cell. The notebook view injects its
-    // own container whenever the cell re-renders, and under jupyterlab-myst
-    // that can land after the deck has placed this one — two drawings on the
-    // slide, only one of them with the fragment fix. This block is now the
-    // only one; notebookAnimate.ts stops injecting while the cell is on a
-    // slide, and this clears anything that arrived before it did.
-    cellNode.querySelectorAll(`.${ANIMATION_CLASS}`).forEach(el => el.remove());
-    Array.from(cellNode.querySelectorAll('[data-animate]')).forEach(el => {
-      if (el !== extracted.div && !el.contains(extracted.div)) {
-        el.remove();
+  /** Select cell `index` of the notebook and bring it into view. */
+  const returnToCell = async (
+    panel: NotebookPanel,
+    index: number
+  ): Promise<void> => {
+    const notebook = panel.content;
+    if (panel.isDisposed || index < 0 || index >= notebook.widgets.length) {
+      return;
+    }
+    notebook.deselectAll();
+    notebook.activeCellIndex = index;
+    notebook.mode = 'command';
+    // The cells have only just gone back; let the notebook lay them out.
+    await nextFrame();
+    await nextFrame();
+    if (panel.isDisposed) {
+      return;
+    }
+    try {
+      await notebook.scrollToItem(index, 'center');
+    } catch (e) {
+      /* superseded by a scroll of the presenter's own */
+    }
+    if (!panel.isDisposed) {
+      notebook.widgets[index]?.node.focus({ preventScroll: true });
+    }
+  };
+
+  /** Typeset the math inside animation blocks; see `buildDeck`. */
+  const typesetAnimations = (blocks: HTMLElement[]): void => {
+    if (!typesetter) {
+      return;
+    }
+    blocks.forEach(block => {
+      try {
+        typesetter.typeset(block);
+      } catch (e) {
+        console.warn('sliveshow: MathJax typeset failed:', e);
       }
     });
   };
 
-  const addToRevealSlide = (slide: any, item: any) => {
+  /** Have the Animate plugin set up the drawings it has not seen yet. */
+  const animateNewDrawings = (session: ISlideshowSession): void => {
+    const fresh = Array.from(session.animations.values())
+      .map(placed => placed.div)
+      .filter(
+        div => div.isConnected && !div.hasAttribute('data-animation-index')
+      );
+    if (fresh.length) {
+      typesetAnimations(fresh);
+      session.container?.dispatchEvent(new CustomEvent('sliveshow:animate'));
+    }
+  };
+
+  /**
+   * Keep every drawing on its slide when a cell is rendered again.
+   *
+   * JupyterLab may draw a cell late, or anew, after it was put on a slide -
+   * long notebooks right after opening, an edited cell, jupyterlab-myst. That
+   * replaces the cell's content: the drawing went with it, and the text the
+   * sanitizer leaves of it took its place. Put the same drawing back, with its
+   * animation where it was. The same goes for the blanks and other fragments
+   * inside such a cell, which come back unnumbered.
+   */
+  const keepAnimationsInPlace = (
+    session: ISlideshowSession,
+    slides: HTMLElement
+  ): void => {
+    /** Nodes of the cells whose content changed since the last frame. */
+    const changed = new Set<Element>();
+    const settle = (): void => {
+      if (session.released) {
+        return;
+      }
+      if (session.rebuilding || !session.reveal?.isReady()) {
+        requestAnimationFrame(settle); // the deck is still being put together
+        return;
+      }
+      const nodes = new Set(changed);
+      changed.clear();
+      let edited = false;
+      session.deck.content.widgets.forEach((cell: any) => {
+        if (nodes.has(cell.node) && cell.model.type === 'markdown') {
+          edited = settleAnimation(session, cell) || edited;
+        }
+      });
+      const unnumbered = slides.querySelector(
+        '.fragment:not([data-fragment-index]):not(.custom)'
+      );
+      if (edited || unnumbered) {
+        const shown = session.reveal.getIndices();
+        if (unnumbered) {
+          new Set(session.sections.values()).forEach(section =>
+            indexFragments(session, section)
+          );
+        }
+        animateNewDrawings(session);
+        session.reveal.sync();
+        session.reveal.slide(shown.h, shown.v, shown.f);
+      }
+    };
+    const observer = new MutationObserver(records => {
+      const idle = changed.size === 0;
+      records.forEach(record => {
+        const cell = (record.target as Element).closest('.jp-Cell');
+        if (cell) {
+          changed.add(cell);
+        }
+      });
+      if (idle && changed.size > 0) {
+        requestAnimationFrame(settle);
+      }
+    });
+    observer.observe(slides, { childList: true, subtree: true });
+    session.cleanups.push(() => observer.disconnect());
+  };
+
+  const addToRevealSlide = (
+    session: ISlideshowSession,
+    slide: any,
+    item: any
+  ) => {
     if (
       item.cell.model.type === 'code' &&
       item.cell.model.metadata.slideshow?.hide_code
@@ -1775,12 +2070,7 @@ const plugin = (
     // as well — so the fix is to place the raw block inside that node and
     // then treat the cell like any other.
     if (item.cell.model.type === 'markdown') {
-      const extracted = extractAnimateDiv(
-        item.cell.model.sharedModel.getSource()
-      );
-      if (extracted) {
-        placeAnimationInCell(item.cell.node, extracted);
-      }
+      settleAnimation(session, item.cell);
     }
 
     if (item.transition) {
@@ -1797,7 +2087,7 @@ const plugin = (
     const container = document.createElement('div');
     container.appendChild(item.cell.node);
     item.children?.forEach((child: any) => {
-      addToRevealSlide(container, child);
+      addToRevealSlide(session, container, child);
     });
     slide.appendChild(container);
     item.fragments?.forEach((fragment: any) => {
@@ -1822,7 +2112,7 @@ const plugin = (
           break;
         }
       }
-      addToRevealSlide(fragContainer, fragment);
+      addToRevealSlide(session, fragContainer, fragment);
       slide.appendChild(fragContainer);
     });
   };
@@ -1917,6 +2207,31 @@ const plugin = (
     });
   };
 
+  /**
+   * Register every cell of `panel` in its layout; see `miscStyles`.
+   *
+   * JupyterLab finds a cell's place among its neighbours by the index it wrote
+   * on each of them, and right after a notebook was opened some do not have
+   * one yet. Its binary search never ends on such a cell, which froze the
+   * page - so number them all first, as JupyterLab does itself.
+   */
+  const registerCells = (panel: NotebookPanel): void => {
+    const layout = panel.content.layout as any;
+    if (!layout?.insertWidget) {
+      return;
+    }
+    panel.content.widgets.forEach((cell, index) => {
+      cell.dataset.windowedListIndex = `${index}`;
+    });
+    panel.content.widgets.forEach((cell: any, index: number) => {
+      try {
+        layout.insertWidget(index, cell);
+      } catch (e) {
+        console.warn('sliveshow: could not realise cell', index, e);
+      }
+    });
+  };
+
   // clean up notebook layout for slideshow
   const miscStyles = async (
     session: ISlideshowSession,
@@ -1925,12 +2240,10 @@ const plugin = (
     const panel = session.deck;
     if (start) {
       panel.content.addClass('slide-container');
-      panel.toolbar.addClass(SlideType.HIDDEN);
-      if (session.windowed) {
-        // Give the deck the toolbar's height too: a second view of the
-        // notebook has no use for a toolbar nobody can see.
-        panel.toolbar.hide();
-      }
+      // Hide the toolbar as a widget, not with a style: JupyterLab would go on
+      // laying it out, find it has no width, and move all its buttons into the
+      // "..." menu, where they stay after the show.
+      panel.toolbar.hide();
 
       guardLayoutDetach(session);
 
@@ -1953,16 +2266,7 @@ const plugin = (
       // from the layout would be attached — i.e. moved back into the viewport
       // — by the next update; one already there at the right index makes that
       // update a no-op, which is what we want once the nodes live in the deck.
-      const layout = panel.content.layout as any;
-      if (layout?.insertWidget) {
-        panel.content.widgets.forEach((cell: any, index: number) => {
-          try {
-            layout.insertWidget(index, cell);
-          } catch (e) {
-            console.warn('sliveshow: could not realise cell', index, e);
-          }
-        });
-      }
+      registerCells(panel);
 
       // detach cells
       session.viewport = panel.content.node.querySelector(
@@ -1985,10 +2289,7 @@ const plugin = (
         .forEach(footer => footer.classList.add(SlideType.HIDDEN));
     } else {
       panel.content.removeClass('slide-container');
-      panel.toolbar.removeClass(SlideType.HIDDEN);
-      if (session.windowed) {
-        panel.toolbar.show();
-      }
+      panel.toolbar.show();
 
       // resume windowing update
       setWindowingMode(panel.content, session.windowingMode);

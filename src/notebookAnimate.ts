@@ -49,7 +49,16 @@ const log = (...args: any[]): void => {
 export interface IExtractedAnimation {
   div: HTMLElement;
   kind: 'html' | 'directive';
+  /** The block's text, by which to recognise what the renderer left of it. */
+  text: string;
 }
+
+/** Fired on a cell's node when a slideshow has given the cell back. */
+export const RELEASED_EVENT = 'sliveshow:released';
+
+/** Text without white space: renderers re-flow it. */
+const squash = (text: string | null): string =>
+  (text ?? '').replace(/\s+/g, '');
 
 /**
  * Extract the animation block from raw markdown source as a detached
@@ -62,7 +71,11 @@ export const extractAnimateDiv = (src: string): IExtractedAnimation | null => {
     wrapper.innerHTML = src;
     const animDiv = wrapper.querySelector('[data-animate]');
     if (animDiv) {
-      return { div: animDiv as HTMLElement, kind: 'html' };
+      return {
+        div: animDiv as HTMLElement,
+        kind: 'html',
+        text: squash(animDiv.textContent)
+      };
     }
   }
   if (src.includes(':::{svg-animate}')) {
@@ -73,7 +86,11 @@ export const extractAnimateDiv = (src: string): IExtractedAnimation | null => {
       const animDiv = document.createElement('div');
       animDiv.setAttribute('data-animate', '');
       animDiv.innerHTML = directiveMatch[1].trim();
-      return { div: animDiv, kind: 'directive' };
+      return {
+        div: animDiv,
+        kind: 'directive',
+        text: squash(animDiv.textContent)
+      };
     }
   }
   return null;
@@ -105,6 +122,7 @@ export const findSanitizedLeftover = (
   rendered: HTMLElement,
   kind: 'html' | 'directive'
 ): Element | null => {
+  // (see also `findLeftoverText`, which recognises the block by its text)
   if (kind === 'html') {
     const divs = rendered.querySelectorAll('div');
     for (let i = 0; i < divs.length; i++) {
@@ -125,6 +143,39 @@ export const findSanitizedLeftover = (
   }
   // No literal `:::` text: jupyterlab-myst parsed the directive itself and
   // owns this output. Caller mounts outside its React tree instead.
+  return null;
+};
+
+/**
+ * Find what the renderer left of an animation block by its text.
+ *
+ * The sanitizer drops the `<svg>` tags and keeps the labels inside them, so
+ * the leftover reads as one run-together line: "X1X2Y1.02502...". Unlike
+ * `findSanitizedLeftover` this needs no particular structure and never takes
+ * another block of the cell for the leftover, so it is safe to run again
+ * whenever the cell has been drawn anew. `placed` is the live block, which is
+ * of course not a leftover.
+ */
+export const findLeftoverText = (
+  root: HTMLElement,
+  text: string,
+  placed: HTMLElement
+): Element | null => {
+  if (!text) {
+    return null;
+  }
+  const divs = root.querySelectorAll('div');
+  for (let i = 0; i < divs.length; i++) {
+    const div = divs[i];
+    if (
+      div.attributes.length === 0 &&
+      !div.contains(placed) &&
+      !placed.contains(div) &&
+      squash(div.textContent) === text
+    ) {
+      return div;
+    }
+  }
   return null;
 };
 
@@ -219,7 +270,9 @@ const plugin: JupyterFrontEndPlugin<void> = {
 
         // Swap the sanitized leftovers for the live animation block, keeping
         // the rest of the cell (headings, prose) intact.
-        const leftover = findSanitizedLeftover(rendered, extracted.kind);
+        const leftover =
+          findLeftoverText(cell.node, extracted.text, animDiv) ??
+          findSanitizedLeftover(rendered, extracted.kind);
         if (leftover) {
           leftover.replaceWith(container);
         } else if (extracted.kind === 'directive') {
@@ -336,6 +389,11 @@ const plugin: JupyterFrontEndPlugin<void> = {
           return;
         }
         hooked.add(cell);
+        cell.node.addEventListener(RELEASED_EVENT, () => {
+          if (!cell.isDisposed && cell.rendered) {
+            scheduleProcess(cell);
+          }
+        });
         const src: string = cell.model?.sharedModel?.getSource() ?? '';
         if (src.includes('data-animate') || src.includes(':::{svg-animate}')) {
           log('hooked animated markdown cell; rendered:', cell.rendered);

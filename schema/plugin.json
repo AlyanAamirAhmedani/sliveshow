@@ -23,6 +23,18 @@
       "type": "string",
       "default": "sliveshow.css"
     },
+    "cell_tools": {
+      "title": "Cell buttons on slides",
+      "description": "Show buttons to move or delete a cell when the pointer rests on it during a slideshow. Deleting can be undone.",
+      "type": "boolean",
+      "default": true
+    },
+    "edit_beside": {
+      "title": "Edit on slides beside the notebook",
+      "description": "Let cells be edited and run on the slides opened beside the notebook, as on full-screen slides. Off, those slides are read-only and follow the notebook next to them. Sliveshow > Allow editing on slides beside notebook switches it for the show that is open.",
+      "type": "boolean",
+      "default": false
+    },
     "reveal_plugins": {
       "title": "Reveal.js plugins",
       "description": "Third-party Reveal.js plugins to load when a slideshow starts. Each entry gives the global variable the plugin registers (name), the URL of its script, optional stylesheet URL(s), and optional configuration merged into Reveal's config. A plugin that fails to load is reported in the browser console and skipped. Two are pre-filled and disabled: chalkboard lets you annotate slides live (B for the chalkboard, C for the notes canvas), and audio-slideshow plays a recording or a spoken narration per slide and advances the show by itself. Set per-cell audio in SLIDESHOW TOOLS; with defaultNotes on, a cell whose slide type is Notes becomes the narration for its slide. Edit this list in the JSON Settings Editor - the form editor mangles the nested config.",
@@ -129,6 +141,10 @@
           {
             "type": "separator",
             "rank": 60
+          },
+          {
+            "command": "slideshow:toggle-editing",
+            "rank": 65
           },
           {
             "command": "slideshow:refresh",
