@@ -56,9 +56,22 @@ To start a slideshow, use the **Sliveshow** menu → **Start from first cell (fu
 
 Code cells keep their prompt on the slides, as in the notebook: `[*]` while a
 cell is running, `[3]` once it has run. In full screen the keys belong to the
-slideshow once you click a slide, so B, X, D D and the other notebook shortcuts
-no longer insert, cut or delete cells behind it. Typing into a code cell,
-**Shift+Enter** to run it and **I, I** to interrupt it still work.
+slideshow once you click a slide, so B, X and the other notebook shortcuts do
+not insert or cut cells behind it. Typing into a code cell, **Shift+Enter** to
+run it and **I, I** to interrupt it still work.
+
+When you exit, the notebook opens at the cell you were presenting.
+
+#### Changing cells while presenting
+
+Cells added while you present, by you or by an AI agent, appear on the slide
+they belong to, and the show stays where it is.
+
+To move or delete a cell, rest the pointer on it (or tap it) and use the
+buttons in its corner. A deleted cell can be brought back with **Undo** in the
+notice that follows. **D, D** deletes the cell you clicked last, unless the
+chalkboard plugin is loaded, which has its own use for D. The buttons can be
+turned off in the settings (**Cell buttons on slides**).
 
 ![Start slideshow](https://github.com/AlyanAamirAhmedani/sliveshow/blob/main/Demo/start_slideshow.png?raw=true)
 
@@ -75,7 +88,7 @@ notebook while the deck is up:
 | **Type in a cell**       | the slide shows it as you type                      |
 | **Run a cell**           | the output appears on the slide                     |
 | **Select a cell**        | the deck jumps to it — see "Following a cell" below |
-| **Add or delete a cell** | the deck rebuilds itself, keeping your place        |
+| **Add or delete a cell** | the slides follow, keeping your place               |
 
 Nothing is exported and there is no preview to reload, because the panel is a
 **second view of the same notebook**: one document, one model, one kernel. Both
@@ -96,6 +109,10 @@ keyboard follows your last click — click the slides to drive them, click the
 notebook to go back to editing. When the panel opens, the notebook keeps the
 focus, so you can carry on typing straight away. The deck's tab is marked with
 a ▶ so you can tell the two views apart.
+
+To edit and run cells on the slides themselves, as in full screen, tick
+**Sliveshow → Allow editing on slides beside notebook**. The setting **Edit on
+slides beside the notebook** makes that the default.
 
 **Esc** shows Reveal's slide overview in either mode; press it again to go back.
 
